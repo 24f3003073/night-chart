@@ -63,7 +63,7 @@ def capture_and_extract(page, stamp):
     page.screenshot(path=f"{CAP}/chart_{stamp}.png", full_page=True)
     raw = page.evaluate(EXTRACT_JS)
     body = page.inner_text("body")
-    m = re.search(r"\bassignment(?:\s*id)?\s*[:#]?\s*([A-Za-z0-9_\-]{4,})", body, re.I)
+    m = re.search(r"(?:assignment|id)\s*[:#]?\s*([A-Za-z0-9_\-]{4,})", body, re.I)
     assignment = m.group(1) if m else None
     log("library found:", raw and raw["lib"], "| assignment:", assignment)
     if not raw or not assignment:
@@ -84,7 +84,7 @@ def put_file(path, text):
 
 def publish(report):
     src = open(__file__, encoding="utf-8").read()
-    src = re.sub(r'(?m)^SITE_URL = ".*?"', 'SITE_URL = "<GA6 page URL>"', src)
+    src = re.sub(r'(?m)^SITE_URL = ".*"$', 'SITE_URL = "<GA6 page URL>"', src)
     bad = "quiz" + "Sign"
     assert "@" not in json.dumps(report), "email found in report"
     assert bad not in src, "sign-in link found in script"
