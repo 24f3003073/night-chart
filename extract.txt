@@ -1,0 +1,148 @@
+import os, re, sys, json, time, base64, datetime, traceback
+from urllib.parse import urljoin
+import requests
+from playwright.sync_api import sync_playwright
+
+SITE_URL = "https://exam.sanand.workers.dev/tds-2026-09-ga6"      # EDIT: the GA6 page address
+GH_USER = "24f3003073"     # EDIT
+REPO = "night-chart"                 # EDIT only if you named it differently
+TOKEN = os.environ.get("GH_TOKEN", "")
+POLL_SECONDS = 30
+CAP = "captures"
+os.makedirs(CAP, exist_ok=True)
+
+def log(*a):
+    line = datetime.datetime.now().strftime("%d-%b %H:%M:%S ") + " ".join(map(str, a))
+    print(line, flush=True)
+    with open("agent.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+def open_question(page):
+    page.goto(SITE_URL)
+    page.wait_for_timeout(2000)
+    try:
+        page.get_by_text("The chart without a CSV").first.click(timeout=3000)
+        page.wait_for_timeout(1000)
+    except Exception:
+        pass
+
+def find_chart_link(page):
+    open_question(page)
+    if "login" in page.url.lower():
+        log("WARNING: looks like you are logged out. Re-run save_login.py")
+    if "No chart currently available" in page.inner_text("body"):
+        return None
+    link = page.locator("a[href*='questionData']").first
+    if link.count() == 0:
+        return None
+    return urljoin(page.url, link.get_attribute("href"))
+
+EXTRACT_JS = """() => {
+ try { if (window.Chart && Chart.instances) { const c = Object.values(Chart.instances)[0];
+   return {lib:'chartjs', labels:c.data.labels, data:c.data.datasets[0].data}; } } catch(e){}
+ try { const el=document.querySelector('.js-plotly-plot');
+   if(el&&el.data) return {lib:'plotly', labels:el.data[0].x, data:el.data[0].y}; } catch(e){}
+ try { if (window.echarts) { for (const el of document.querySelectorAll('div,canvas')) {
+   const i=echarts.getInstanceByDom(el); if(i){const o=i.getOption();
+   return {lib:'echarts', labels:o.xAxis[0].data, data:o.series[0].data};} } } } catch(e){}
+ return null; }"""
+
+def to_values(raw):
+    values = {}
+    for label, v in zip(raw["labels"], raw["data"]):
+        if isinstance(v, dict):
+            v = v.get("value")
+        if isinstance(v, list):
+            v = v[-1]
+        values[str(label)] = int(round(float(v)))
+    return values
+
+def capture_and_extract(page, stamp):
+    page.wait_for_timeout(4000)
+    open(f"{CAP}/chart_{stamp}.html", "w", encoding="utf-8").write(page.content())
+    page.screenshot(path=f"{CAP}/chart_{stamp}.png", full_page=True)
+    raw = page.evaluate(EXTRACT_JS)
+    body = page.inner_text("body")
+    m = re.search(r"(?:assignment|id)\s*[:#]?\s*([A-Za-z0-9_\-]{4,})", body, re.I)
+    assignment = m.group(1) if m else None
+    log("library found:", raw and raw["lib"], "| assignment:", assignment)
+    if not raw or not assignment:
+        return None, None
+    return assignment, to_values(raw)
+
+def put_file(path, text):
+    url = f"https://api.github.com/repos/{GH_USER}/{REPO}/contents/{path}"
+    h = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/vnd.github+json"}
+    sha = requests.get(url, headers=h).json().get("sha")
+    body = {"message": f"add {path}",
+            "content": base64.b64encode(text.encode()).decode()}
+    if sha:
+        body["sha"] = sha
+    r = requests.put(url, headers=h, json=body)
+    r.raise_for_status()
+    return r.json()["commit"]["sha"]
+
+def publish(report):
+    src = open(__file__, encoding="utf-8").read()
+    src = re.sub(r'(?m)^SITE_URL = ".*"$', 'SITE_URL = "<GA6 page URL>"', src)
+    bad = "quiz" + "Sign"
+    assert "@" not in json.dumps(report), "email found in report"
+    assert bad not in src, "sign-in link found in script"
+    assert not re.search(r"[\w.]+@[\w.]*iitm\.ac\.in", src), "email found in script"
+    put_file("README.md", "# Night chart\nAn automated Playwright agent waits for the chart, "
+             "reads the revenue values, and publishes report.json. See extract.txt.\n")
+    put_file("extract.txt", src)
+    sha = put_file("report.json", json.dumps(report))   # last commit holds all 3 files
+    return f"https://github.com/{GH_USER}/{REPO}/blob/{sha}/report.json"
+
+def submit(page, permalink):
+    open(f"{CAP}/permalink.txt", "w").write(permalink)
+    try:
+        open_question(page)
+        page.get_by_label("GitHub report permalink").fill(permalink)
+        page.get_by_role("button", name="Submit and grade").click()
+        page.wait_for_timeout(5000)
+        page.screenshot(path=f"{CAP}/submitted.png")
+        log("submitted")
+    except Exception:
+        log("Auto-submit failed; paste this yourself:", permalink)
+
+def main():
+    if not TOKEN:
+        sys.exit("Set GH_TOKEN first")
+    if len(sys.argv) > 1 and sys.argv[1] == "test":
+        print(publish({"assignment": "TEST", "values": {"D01": 1}}))
+        return
+    failures = 0
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        ctx = browser.new_context(storage_state="state.json")
+        page = ctx.new_page()
+        while True:
+            try:
+                link = find_chart_link(page)
+                if not link:
+                    log("no chart yet")
+                    time.sleep(POLL_SECONDS)
+                    continue
+                log("CHART OPEN")
+                page.goto(link)
+                stamp = datetime.datetime.now().strftime("%H%M%S")
+                assignment, values = capture_and_extract(page, stamp)
+                if not values:
+                    failures += 1
+                    log("could not read values; captures saved. attempt", failures)
+                    if failures >= 3:
+                        break
+                    time.sleep(POLL_SECONDS)
+                    continue
+                permalink = publish({"assignment": assignment, "values": values})
+                log("permalink:", permalink)
+                submit(page, permalink)
+                break
+            except Exception:
+                log(traceback.format_exc())
+                time.sleep(POLL_SECONDS)
+        browser.close()
+
+main()
